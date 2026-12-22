@@ -906,7 +906,7 @@ function setupGrid() {
       mesh: makeKartMesh(kartIdx, racerIdx),
     };
     r.prevS = wrapS(r.s, track.len);
-    r.progress = r.s;
+    r.progress = r.s + 6; // front row (s=-6) starts at progress 0
     scene.add(r.mesh);
     S.racers.push(r);
     if (isPlayer) S.player = r;
@@ -1061,7 +1061,12 @@ function stepRacerCommon(r, dt) {
       if (r.lap > 3 && r.finishTime == null) r.finishTime = S.raceTime;
     }
   }
-  r.progress = (r.lap - 1) * track.len + r.s - (-6); // grid offset normalised
+  // r.s already accumulates across laps (it is never wrapped), so progress
+  // is simply total distance from the front-row grid slot. Adding
+  // (lap-1)*len on top double-counted every lap: progress jumped a whole
+  // track length at each line crossing, saturating the rubber-band gap and
+  // inflating podium gaps until every racer had crossed.
+  r.progress = r.s + 6;
   r.lat = clamp(r.lat, -(half + 3.6), half + 3.6);
 }
 function topSpeedOf(r) {
@@ -1638,11 +1643,30 @@ function finishRace() {
   }
   $('finishtitle').textContent = p.position === 1 ? 'YOU WIN!' : p.position <= 3 ? 'PODIUM P' + p.position + '!' : 'FINISH P' + p.position;
   $('finishsub').textContent = ROUTES[S.route].name + ' · ' + DIFFS[S.diff].name + ' · best lap ' + fmtTime(p.bestLap);
+  // One comparable column: the winner's total time, then every other racer's
+  // gap to the winner. Each racer gets a finish time — real if they have
+  // crossed the line, otherwise projected from their remaining distance at
+  // that kart's own cruising pace (top speed less a cornering allowance),
+  // not one fixed speed for all — and gaps are differences of those times.
+  const winner = sorted[0];
+  const finishProgress = 3 * track.len + 6; // progress is total distance s + 6
+  const finishAt = (r) => {
+    if (r.finishTime != null) return r.finishTime;
+    const pace = clamp((r.perf ? r.perf.top : 42) * 0.88, 24, 46);
+    return S.raceTime + Math.max(0, finishProgress - r.progress) / pace;
+  };
+  const winnerTime = finishAt(winner);
+  let prevGap = 0; // projected gaps stay monotonic down the standings
+  const gapOf = (r) => {
+    if (r === winner) return fmtTime(winnerTime);
+    prevGap = Math.max(prevGap, finishAt(r) - winnerTime);
+    return '+' + prevGap.toFixed(1) + 's';
+  };
   $('standings').innerHTML = sorted.map((r) =>
     '<div class="r' + (r.isPlayer ? ' me' : '') + '"><span class="p">P' + r.position + '</span>' +
     '<span class="dot" style="background:#' + new THREE.Color(RACERS[r.racerIdx].color).getHexString() + '"></span>' +
     '<span>' + r.name + (r.isPlayer ? ' (YOU)' : '') + '</span><span class="k">' + r.kartName + '</span>' +
-    '<span class="t">' + (r.finishTime != null ? fmtTime(r.finishTime) : '+' + Math.max(0, (sorted[0].progress - r.progress) / 38).toFixed(1) + 's') + '</span></div>').join('');
+    '<span class="t">' + gapOf(r) + '</span></div>').join('');
   show('finish');
   $('hud').classList.remove('hidden');
   document.body.classList.add('finished');
@@ -1847,9 +1871,9 @@ window.__TAGP = {
   },
   teleport: (frac, lap) => {
     const p = S.player;
-    p.s = frac * track.len;
     if (lap) { p.lap = lap; p.cp = 3; p.lapStart = S.raceTime - 55; }
-    p.progress = (p.lap - 1) * track.len + p.s + 6;
+    p.s = (p.lap - 1) * track.len + frac * track.len; // s accumulates across laps
+    p.progress = p.s + 6;
     placeRacers(0);
     updatePositions();
   },

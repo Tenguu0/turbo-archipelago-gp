@@ -7,7 +7,7 @@
 //
 // Local check:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,10 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// Reviser gate: refuse a broken entry before anything is copied or a dossier
+// is built, with every problem named at once instead of a silent bad submit.
+validateEntry(here);
 
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
@@ -33,6 +37,77 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+/**
+ * Entry self-checks the dossier caps alone do not cover: the playable page and
+ * its bundle must exist, exactly four screenshots must be present and each
+ * within the 256 KiB cap, the cover and icon must ship, and the README must
+ * carry the three live make.fun badges plus the bounty link. Every failure
+ * is collected and thrown together so one local run shows all of them.
+ */
+function validateEntry(root: string): void {
+  const problems: string[] = [];
+  const BOUNTY = 'best-kart-racer-game-20261222-1600';
+  const fileBytes = (rel: string): number | null => {
+    try {
+      const st = lstatSync(join(root, rel));
+      return st.isFile() ? st.size : null;
+    } catch {
+      return null;
+    }
+  };
+
+  for (const rel of ['game/index.html', 'game/bundle.min.js', 'cover.jpg', 'icon.png']) {
+    const bytes = fileBytes(rel);
+    if (bytes === null) problems.push(`${rel} is missing (the entry must ship it)`);
+    else if (bytes === 0) problems.push(`${rel} is empty`);
+  }
+
+  const shotsDir = join(root, 'screenshots');
+  let shots: string[] = [];
+  try {
+    shots = readdirSync(shotsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && !e.name.startsWith('.'))
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    problems.push('screenshots/ is missing or unreadable (exactly 4 screenshots are required)');
+  }
+  if (shots.length !== 4) {
+    problems.push(`screenshots/ must hold exactly 4 screenshots, found ${shots.length}${shots.length ? `: ${shots.join(', ')}` : ''}`);
+  }
+  for (const name of shots) {
+    const bytes = fileBytes(join('screenshots', name));
+    if (bytes === null || bytes === 0) problems.push(`screenshots/${name} is missing or empty`);
+    else if (bytes > 262144) problems.push(`screenshots/${name} is ${bytes.toLocaleString('en-US')} bytes (max 262,144 = 256 KiB)`);
+    if (!/\.(?:jpe?g|png)$/i.test(name)) problems.push(`screenshots/${name} is not a .jpg/.png screenshot`);
+  }
+
+  let readme = '';
+  try {
+    readme = readFileSync(join(root, 'README.md'), 'utf8');
+  } catch {
+    problems.push('README.md is missing or unreadable');
+  }
+  if (readme) {
+    const required: [string, string][] = [
+      [`https://make.fun/badge/${BOUNTY}.svg`, 'competition badge'],
+      [`https://make.fun/badge/${BOUNTY}/Tenguu0/turbo-archipelago-gp/rank.svg`, 'rank badge'],
+      [`https://make.fun/badge/${BOUNTY}/Tenguu0/turbo-archipelago-gp/reward.svg`, 'reward badge'],
+      [`https://make.fun/bounty/${BOUNTY}`, 'bounty link'],
+    ];
+    for (const [needle, label] of required) {
+      if (!readme.includes(needle)) problems.push(`README.md is missing the ${label}: ${needle}`);
+    }
+  }
+
+  if (problems.length > 0) {
+    throw new Error(
+      `main.ts: entry validation failed (${problems.length} problem${problems.length === 1 ? '' : 's'}); no dossier written:\n` +
+        problems.map((p) => `  - ${p}`).join('\n'),
+    );
+  }
+}
+
 try {
   writeFileSync(
     join(out, 'dossier.json'),
